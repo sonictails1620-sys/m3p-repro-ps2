@@ -13,6 +13,13 @@
 #include <string.h>
 #include <dirent.h>
 
+extern unsigned char usbd_irx[];
+extern unsigned int size_usbd_irx;
+extern unsigned char usbhdfsd_irx[];
+extern unsigned int size_usbhdfsd_irx;
+extern unsigned char audsrv_irx[];
+extern unsigned int size_audsrv_irx;
+
 static char padBuf[256] __attribute__((aligned(64)));
 
 #define MAX_FILES 32
@@ -22,11 +29,10 @@ int selectedFile = -1;
 int isPlaying = 0;
 int karaokeMode = 0;
 char currentPath[64] = "mass0:/";
+char statusText[128] = "Selecciona una pista WAV";
 
 FILE *wavFile = NULL;
 short audioBuf[2048];
-
-// Cursor
 float curX = 320.0f, curY = 240.0f;
 
 int hitTest(float x, float y, float bx, float by, float bw, float bh) {
@@ -36,7 +42,10 @@ int hitTest(float x, float y, float bx, float by, float bw, float bh) {
 void scanFiles(const char *path) {
     fileCount = 0;
     DIR *d = opendir(path);
-    if (!d) return;
+    if (!d) {
+        snprintf(statusText, sizeof(statusText), "No se pudo abrir %s", path);
+        return;
+    }
     struct dirent *dir;
     while ((dir = readdir(d)) != NULL && fileCount < MAX_FILES) {
         int len = strlen(dir->d_name);
@@ -47,6 +56,7 @@ void scanFiles(const char *path) {
         }
     }
     closedir(d);
+    snprintf(statusText, sizeof(statusText), "%s (%d pistas WAV)", path, fileCount);
 }
 
 void openWav(int idx) {
@@ -56,7 +66,7 @@ void openWav(int idx) {
     snprintf(full, sizeof(full), "%s%s", currentPath, files[idx]);
     wavFile = fopen(full, "rb");
     if (wavFile) {
-        fseek(wavFile, 44, SEEK_SET); // Saltar cabecera WAV estándar
+        fseek(wavFile, 44, SEEK_SET);
         struct audsrv_fmt_t fmt;
         fmt.bits = 16;
         fmt.freq = 44100;
@@ -65,6 +75,7 @@ void openWav(int idx) {
         audsrv_set_volume(MAX_VOLUME);
         selectedFile = idx;
         isPlaying = 1;
+        snprintf(statusText, sizeof(statusText), "Reproduciendo: %.45s", files[idx]);
     }
 }
 
@@ -83,7 +94,6 @@ void updateAudio() {
             }
             audsrv_play_audio((char*)audioBuf, r);
         } else {
-            // Siguiente canción secuencial
             if (fileCount > 0) openWav((selectedFile + 1) % fileCount);
         }
     }
@@ -101,10 +111,14 @@ int main(int argc, char *argv[]) {
     SifLoadModule("rom0:PADMAN", 0, NULL);
     SifLoadModule("rom0:LIBSD", 0, NULL);
 
+    SifExecModuleBuffer(usbd_irx, size_usbd_irx, 0, NULL, NULL);
+    SifExecModuleBuffer(usbhdfsd_irx, size_usbhdfsd_irx, 0, NULL, NULL);
+    SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, NULL);
+
+    audsrv_init();
     padInit(0);
     padPortOpen(0, 0, padBuf);
 
-    // Iniciar gráficos gsKit
     GSGLOBAL *gsGlobal = gsKit_init_global();
     gsGlobal->Mode = GS_MODE_NTSC;
     gsGlobal->Interlace = GS_INTERLACED;
@@ -118,9 +132,13 @@ int main(int argc, char *argv[]) {
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC, D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
     dmaKit_chan_init(DMA_CHANNEL_GIF);
     gsKit_init_screen(gsGlobal);
+
+    GSFONTM *fontm = gsKit_init_fontm();
+    gsKit_fontm_upload(gsGlobal, fontm);
+    fontm->Spacing = 0.75f;
+
     gsKit_mode_switch(gsGlobal, GS_ONESHOT);
 
-    // Colores UI m3p repro
     u64 cBg     = GS_SETREG_RGBAQ(0x12, 0x12, 0x18, 0x80, 0x00);
     u64 cPanel  = GS_SETREG_RGBAQ(0x1E, 0x1E, 0x2A, 0x80, 0x00);
     u64 cAccent = GS_SETREG_RGBAQ(0x6C, 0x5C, 0xE7, 0x80, 0x00);
@@ -129,6 +147,8 @@ int main(int argc, char *argv[]) {
     u64 cCursor = GS_SETREG_RGBAQ(0xFF, 0x76, 0x75, 0x80, 0x00);
     u64 cWhite  = GS_SETREG_RGBAQ(0xFF, 0xFF, 0xFF, 0x80, 0x00);
 
+    // Esperar breve montaje USB
+    for (int w = 0; w < 60; w++) { gsKit_vsync_wait(); }
     scanFiles(currentPath);
 
     struct padButtonStatus buttons;
@@ -142,7 +162,6 @@ int main(int argc, char *argv[]) {
             u32 new_pad = paddata & ~old_pad;
             old_pad = paddata;
 
-            // Mover cursor con cruceta o stick izquierdo
             float speed = 5.0f;
             if (paddata & PAD_LEFT)  curX -= speed;
             if (paddata & PAD_RIGHT) curX += speed;
@@ -159,61 +178,71 @@ int main(int argc, char *argv[]) {
             if (curY < 0) curY = 0;
             if (curY > 438) curY = 438;
 
-            // Clic con botón X (PAD_CROSS)
             if (new_pad & PAD_CROSS) {
-                // Botón USB (mass0:/)
-                if (hitTest(curX, curY, 30, 20, 120, 35)) {
+                if (hitTest(curX, curY, 30, 18, 110, 34)) {
                     strcpy(currentPath, "mass0:/");
                     scanFiles(currentPath);
                 }
-                // Botón MX4SIO (mass1:/)
-                else if (hitTest(curX, curY, 165, 20, 120, 35)) {
+                else if (hitTest(curX, curY, 150, 18, 110, 34)) {
                     strcpy(currentPath, "mass1:/");
                     scanFiles(currentPath);
                 }
-                // Lista de pistas (8 visibles)
                 for (int i = 0; i < 8 && i < fileCount; i++) {
-                    if (hitTest(curX, curY, 30, 75 + i * 32, 580, 28)) {
+                    if (hitTest(curX, curY, 30, 72 + i * 32, 580, 28)) {
                         openWav(i);
                     }
                 }
-                // Controles inferiores: Prev, Play/Pause, Next, Karaoke
-                if (hitTest(curX, curY, 110, 360, 80, 45) && fileCount > 0) {
+                if (hitTest(curX, curY, 90, 375, 90, 42) && fileCount > 0) {
                     openWav((selectedFile - 1 + fileCount) % fileCount);
                 }
-                else if (hitTest(curX, curY, 210, 360, 90, 45)) {
+                else if (hitTest(curX, curY, 195, 375, 110, 42)) {
                     isPlaying = !isPlaying;
                 }
-                else if (hitTest(curX, curY, 320, 360, 80, 45) && fileCount > 0) {
+                else if (hitTest(curX, curY, 320, 375, 90, 42) && fileCount > 0) {
                     openWav((selectedFile + 1) % fileCount);
                 }
-                else if (hitTest(curX, curY, 420, 360, 110, 45)) {
+                else if (hitTest(curX, curY, 425, 375, 125, 42)) {
                     karaokeMode = !karaokeMode;
                 }
             }
         }
 
-        // Dibujar interfaz
         gsKit_clear(gsGlobal, cBg);
 
-        // Barra superior (Fuentes)
-        gsKit_prim_sprite(gsGlobal, 30, 20, 150, 55, 1, strcmp(currentPath, "mass0:/") == 0 ? cAccent : cBtn);
-        gsKit_prim_sprite(gsGlobal, 165, 20, 285, 55, 1, strcmp(currentPath, "mass1:/") == 0 ? cAccent : cBtn);
+        // Barra superior
+        gsKit_prim_sprite(gsGlobal, 30, 18, 140, 52, 1, strcmp(currentPath, "mass0:/") == 0 ? cAccent : cBtn);
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 45, 25, 2, 0.55f, cWhite, "USB (mass0)");
 
-        // Panel de lista de canciones
-        gsKit_prim_sprite(gsGlobal, 20, 68, 620, 345, 1, cPanel);
+        gsKit_prim_sprite(gsGlobal, 150, 18, 260, 52, 1, strcmp(currentPath, "mass1:/") == 0 ? cAccent : cBtn);
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 162, 25, 2, 0.55f, cWhite, "MX4SIO");
+
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 280, 25, 2, 0.55f, cActive, "M3P REPRO PS2");
+
+        // Panel de canciones
+        gsKit_prim_sprite(gsGlobal, 20, 64, 620, 338, 1, cPanel);
         for (int i = 0; i < 8 && i < fileCount; i++) {
             u64 rowCol = (i == selectedFile) ? cActive : cBtn;
-            gsKit_prim_sprite(gsGlobal, 30, 75 + i * 32, 610, 103 + i * 32, 2, rowCol);
+            gsKit_prim_sprite(gsGlobal, 30, 72 + i * 32, 610, 100 + i * 32, 2, rowCol);
+            gsKit_fontm_print_scaled(gsGlobal, fontm, 40, 77 + i * 32, 3, 0.52f, cWhite, files[i]);
         }
 
-        // Botones de reproducción
-        gsKit_prim_sprite(gsGlobal, 110, 360, 190, 405, 2, cBtn);
-        gsKit_prim_sprite(gsGlobal, 210, 360, 300, 405, 2, isPlaying ? cActive : cAccent);
-        gsKit_prim_sprite(gsGlobal, 320, 360, 400, 405, 2, cBtn);
-        gsKit_prim_sprite(gsGlobal, 420, 360, 530, 405, 2, karaokeMode ? cActive : cBtn);
+        // Estado actual
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 30, 344, 2, 0.50f, cWhite, statusText);
 
-        // Dibujar Cursor (puntero)
+        // Botones inferiores
+        gsKit_prim_sprite(gsGlobal, 90, 375, 180, 417, 2, cBtn);
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 112, 385, 3, 0.55f, cWhite, "PREV");
+
+        gsKit_prim_sprite(gsGlobal, 195, 375, 305, 417, 2, isPlaying ? cActive : cAccent);
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 212, 385, 3, 0.55f, cWhite, isPlaying ? "PAUSE" : "PLAY");
+
+        gsKit_prim_sprite(gsGlobal, 320, 375, 410, 417, 2, cBtn);
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 342, 385, 3, 0.55f, cWhite, "NEXT");
+
+        gsKit_prim_sprite(gsGlobal, 425, 375, 550, 417, 2, karaokeMode ? cActive : cBtn);
+        gsKit_fontm_print_scaled(gsGlobal, fontm, 440, 385, 3, 0.55f, cWhite, "KARAOKE");
+
+        // Cursor
         gsKit_prim_triangle(gsGlobal, curX, curY, curX + 14, curY + 10, curX + 5, curY + 18, 5, cCursor);
         gsKit_prim_line(gsGlobal, curX, curY, curX + 14, curY + 10, 6, cWhite);
         gsKit_prim_line(gsGlobal, curX, curY, curX + 5, curY + 18, 6, cWhite);
