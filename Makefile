@@ -2,7 +2,7 @@ EE_BIN = M3P_REPRO.ELF
 EE_OBJS = main.o usbd_irx.o usbhdfsd_irx.o audsrv_irx.o
 EE_INCS += -I$(PS2DEV)/gsKit/include
 EE_LDFLAGS += -L$(PS2DEV)/gsKit/lib
-EE_LIBS = -lgskit -ldmakit -lpad -laudsrv -lm
+EE_LIBS = -lgskit -ldmakit -lpad -laudsrv -lpatches -lm
 
 all: $(EE_BIN)
 
